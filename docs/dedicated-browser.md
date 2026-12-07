@@ -10,7 +10,15 @@ Prerequisites: working WSL2/WSLg, a Debian guest registered as BridgeChrome, ipr
 
 For the optional acceptance test install tests/verify_browser_session.py as /opt/bridge-chrome/verify_wsl.py beside the guest module. On Windows run that test with Python, passing first, again, private, then return as the first argument and the same fresh UUID as the second. This exercises real Chrome, cookie retention, page and Worker time zones, relay failure and attempted direct connections using test servers.
 
-### macOS preview
+### macOS native Chrome
+
+Double-click `macos/native-browser.command` and enter the port of a local HTTP CONNECT proxy. The launcher prompts for an IANA time zone, a browser language and the session mode. It defaults to `America/Los_Angeles`, `en-US` and incognito. Remember login uses a dedicated Chrome profile under Application Support. The launcher leaves the system proxy, system time zone and the regular Chrome profile alone.
+
+Use a verified local proxy endpoint. The launcher gives Chrome one fixed proxy and disables the implicit loopback bypass and non-proxied WebRTC UDP. Its HTTP(S) fail-closed behavior applies to the launched Chrome session. It does not install a system firewall or a Network Extension.
+
+Run `python3 tests/verify_native_macos_browser.py` on a Mac with Google Chrome installed. The headless Chrome test exercises the launcher arguments in two time zones and languages. It confirms that the browser reaches a test relay, then closes the relay including any preconnected sockets. After the cut, it requires both HTTP and HTTPS requests to fail and a directly reachable witness to report zero browser connections.
+
+### macOS Debian VM preview
 
 This is a host launcher for an existing graphical Debian VM, including arm64 Debian Chromium on Apple Silicon. It does not install the VM or a macOS system-wide guard. The window appears in the VM console. A local HTTP CONNECT relay must already be running on the Mac. If ordinary access to Claude is blocked, choose a dedicated permitted relay. Do not give the guest browser the ordinary blocked proxy. Mac desktop and SSH lifecycle have not been validated on physical Mac hardware.
 
