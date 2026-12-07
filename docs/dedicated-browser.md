@@ -28,3 +28,11 @@ This is a host launcher for an existing graphical Debian VM, including arm64 Deb
    Omit --remember-login for a fresh incognito session. Add --authenticated if the host HTTP proxy requires username session and a password. Keep the launcher running until the browser closes. The SSH stream carries only proxy frames and connects to the configured loopback port. No public proxy listener is created.
 
 The profile remembers cookies until expiry or revocation by the website. Neither platform guarantees continued login.
+
+### Proposed remote control from DSH Go
+
+The proposed mobile interface lets DSH Go control a desktop browser extension. A user selects a paired Windows or Mac host and attaches to its dedicated browser session. The desktop launcher owns the browser process and profile. The extension handles browser-side control, and DSH Go presents the session on the phone.
+
+The desktop sends the dedicated browser view to DSH Go, including sign-in popups that belong to the session. DSH Go sends taps, scrolling and text input back to the desktop. A mobile disconnect detaches the view and leaves the desktop session running. Website connections continue through the desktop proxy. Cookies stay in the desktop profile, and the browser's time zone and proxy-failure behavior remain under desktop control.
+
+This is a design proposal. The pairing, display transport, popup capture and input integration still need validation against the DSH and DSH Go implementations. The current release does not include a mobile control endpoint.
