@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+case "$#:$*" in 0:|1:--remember-login) ;; *) exit 2 ;; esac
+exec unshare --net --pid --fork --kill-child --mount-proc sh -ec '
+  ip link set lo up
+  exec runuser -u bridgechrome -- env DISPLAY=:0 XAUTHORITY=/home/bridgechrome/.Xauthority python3 /opt/bridge-chrome/bridge_wsl.py --chromium "$@"
+' sh "$@"

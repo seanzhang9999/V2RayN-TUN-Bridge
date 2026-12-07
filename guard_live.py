@@ -21,9 +21,9 @@ alias = 'mihomo_tun_controller'
 STATE = Path(os.environ['LOCALAPPDATA']) / 'v2rayn-tun-controller/guard-live.json'
 
 
-def tun_luid():
+def adapter_luid(name):
     value = c.c_uint64()
-    if not c.windll.iphlpapi.ConvertInterfaceAliasToLuid(c.c_wchar_p(alias), c.byref(value)):
+    if not c.windll.iphlpapi.ConvertInterfaceAliasToLuid(c.c_wchar_p(name), c.byref(value)):
         index=c.c_uint32()
         api=c.windll.iphlpapi
         if api.ConvertInterfaceLuidToIndex(c.byref(value),c.byref(index)):
@@ -31,9 +31,35 @@ def tun_luid():
         # MIB_IFROW: WCHAR name[256], then index; oper status follows admin status.
         row=c.create_string_buffer(1024)
         c.c_uint32.from_buffer(row,512).value=index.value
-        if api.GetIfEntry(c.byref(row))==0 and c.c_uint32.from_buffer(row,544).value in (4,5):
+        if api.GetIfEntry(c.byref(row))==0 and (name == alias or c.c_uint32.from_buffer(row,516).value == 53) and c.c_uint32.from_buffer(row,544).value in (4,5):
             return value.value
     return None
+
+
+def native_luid():
+    # Accept only the Xray Wintun name configured by this installation.
+    try:
+        cfg = json.loads(config_path().read_text(encoding='utf-8-sig'))
+        if not any(i.get('protocol') == 'tun' and i.get('settings', {}).get('name') == 'xray_tun'
+                   for i in cfg.get('inbounds', [])):
+            return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return adapter_luid('xray_tun')
+
+
+def tun_luid():
+    native = native_luid()
+    if native:
+        index = c.c_uint32()
+        route = c.c_uint32()
+        api = c.windll.iphlpapi
+        target = int.from_bytes(socket.inet_aton('1.1.1.1'), 'little')
+        if (api.ConvertInterfaceLuidToIndex(c.byref(c.c_uint64(native)), c.byref(index)) == 0
+                and api.GetBestInterface(c.c_uint32(target), c.byref(route)) == 0
+                and route.value == index.value):
+            return native
+    return adapter_luid(alias)
 
 
 @contextlib.contextmanager
@@ -101,7 +127,7 @@ def add_tun_filters(handle, sub, luid):
     value = c.c_uint64(luid)
     condition = g['Condition'](g['guid']('4cd62a49-59c3-4969-b7f3-bda5d32890a4'), 0,
                                g['Value'](4, g['Data'](pointer=c.addressof(value))))
-    return [g['add_filter'](handle, sub, layer, 'Mihomo TUN', g['PERMIT'], 13, [condition])
+    return [g['add_filter'](handle, sub, layer, 'Active TUN', g['PERMIT'], 13, [condition])
             for layer in g['LAYERS']]
 
 
@@ -284,12 +310,14 @@ def activate(handle, *, for_tun=False):
                 if for_tun and g['read_node_details']() != (core, host, transport):
                     raise ValueError('准备期间 v2rayN 已切换节点')
             except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-                if for_tun:
+                if for_tun or native_luid():
                     raise RuntimeError(f'启动预检失败，未安装本次保护规则：{exc}') from exc
                 # Keep protection and captive login available before VPN connectivity exists.
                 addresses=[]
             next_identity_check=0
             interface=tun_luid()
+            if native_luid() and not interface:
+                raise RuntimeError('v2rayN TUN 已存在但未确认公网路由，未安装保护')
             dhcp_interfaces = physical_luids(tuple(socket.if_nameindex()))
             tun_filters = install(handle,core,addresses,transport,networks,interface,dhcp_interfaces=dhcp_interfaces)
             report('保护已开启 · IPv4 / IPv6')
@@ -359,6 +387,10 @@ def activate(handle, *, for_tun=False):
 def tun_control(start):
     import subprocess
     from local_access import ROOT
+    if start and native_luid():
+        raise RuntimeError('v2rayN TUN 已开启，请只点“开启保护”。切换到 Bridge 前先在 v2rayN 关闭 TUN。')
+    if not start and not adapter_luid(alias):
+        return report('Bridge TUN 未运行')
     if not start:
         from bridge_monitor import preserve_on_stop
         preserve_on_stop('停止 TUN')
@@ -410,7 +442,7 @@ def tun_control(start):
             log.write((str(exc)+'\n').encode('utf-8'))
             raise
         log.write(f'[{time.strftime("%Y-%m-%d %H:%M:%S")}] exit={result.returncode}\n'.encode())
-        if result.returncode and not (start and result.returncode==11 and tun_luid()):
+        if result.returncode and not (start and result.returncode==11 and adapter_luid(alias)):
             from local_access import read
             message = f'TUN 操作失败（{result.returncode}），请查看 TUN 工作日志'
             status_path = ROOT/'mihomo-runtime-report.json'

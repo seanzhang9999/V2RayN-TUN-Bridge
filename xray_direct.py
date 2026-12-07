@@ -33,26 +33,53 @@ def literal_targets(rule):
     return result
 
 
+def _image_path(pid):
+    """Query the executable with minimum rights, including elevated processes."""
+    import ctypes as c
+    from ctypes import wintypes as w
+    kernel = c.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD)]
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:
+        raise c.WinError(c.get_last_error())
+    try:
+        size = w.DWORD(32768)
+        buf = c.create_unicode_buffer(size.value)
+        if not kernel.QueryFullProcessImageNameW(handle, 0, buf, c.byref(size)):
+            raise c.WinError(c.get_last_error())
+        return Path(buf.value).resolve()
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def verify_core(exe):
-    # Both the base listener and the v2rayN installation must identify this executable.
     script = r"""
 $ErrorActionPreference='Stop'
-$owner=@(& "$env:SystemRoot\System32\netstat.exe" -ano -p TCP |
+$owners=@(& "$env:SystemRoot\System32\netstat.exe" -ano -p TCP |
     ForEach-Object { if ($_ -match '^\s*TCP\s+127\.0\.0\.1:1081\s+0\.0\.0\.0:0\s+LISTENING\s+(\d+)\s*$') { [int]$Matches[1] } })
-if ($owner.Count -ne 1) {exit 1}
-$core=(Get-Process -Id $owner[0]).Path
-$match=@(Get-Process -Name v2rayN | Where-Object {
-    $_.Path -and [IO.Path]::GetFullPath((Join-Path (Split-Path $_.Path) 'bin/Xray/xray.exe')) -eq $core
-})
-if (!$core -or !$match.Count) {exit 1}
-[Console]::OutputEncoding=[Text.Encoding]::UTF8
-[Console]::Write($core)
+if ($owners.Count -ne 1) {exit 1}
+@{owner=$owners[0]; clients=@((Get-Process -Name v2rayN).Id)} | ConvertTo-Json -Compress
 """
     shell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
     cmd = subprocess.run([str(shell), '-NoProfile', '-NonInteractive', '-Command', script],
                          capture_output=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW)
-    if cmd.returncode or Path(cmd.stdout.decode('utf-8-sig').strip()).resolve() != exe.resolve():
-        raise RuntimeError('无法确认 1081 监听进程属于当前 v2rayN 安装，已取消本次测试')
+    if cmd.returncode:
+        raise RuntimeError('未找到唯一的 127.0.0.1:1081 监听进程或运行中的 v2rayN')
+    ids = json.loads(cmd.stdout)
+    core = _image_path(ids['owner'])
+    if core == exe.resolve():
+        for pid in ids['clients']:
+            try:
+                client = _image_path(pid)
+            except OSError:
+                continue
+            if client.name.lower() == 'v2rayn.exe' and (client.parent / 'bin/Xray/xray.exe').resolve() == core:
+                return
+    raise RuntimeError('1081 监听进程与当前 v2rayN 安装的 Xray 路径未能匹配')
+
 
 def _fields(data):
     """Decode the scalar and length-delimited fields used by Xray GeoIPList."""

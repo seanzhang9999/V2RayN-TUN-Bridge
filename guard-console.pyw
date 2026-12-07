@@ -83,7 +83,7 @@ def grouped_rules(rows):
 
 import guard_live
 from local_panel import AccessPanel
-from local_access import ROOT, read
+from local_access import ROOT, read, save
 sys.path.insert(0, str(HERE / 'src'))
 from tun_controller.network_monitor import windows_physical_routes
 
@@ -129,7 +129,7 @@ class Console:
         self.events = queue.Queue()
         self.running = False
         self.rows = None
-        self.status = tk.StringVar(value='开启保护会持续生效，直到手动关闭。需要接管应用流量时请点“开启保护并启动 TUN”。')
+        self.status = tk.StringVar(value='开启保护会持续生效，直到手动关闭。使用 v2rayN 自带 TUN 时只点“开启保护”。')
         self.source = tk.StringVar()
         body = ttk.Frame(root, padding=18)
         body.pack(fill='both', expand=True)
@@ -162,6 +162,23 @@ class Console:
         ttk.Label(body, textvariable=self.status).pack(anchor='w')
         tabs = ttk.Notebook(body)
         tabs.pack(fill='both', expand=True, pady=(10, 0))
+        claude = ttk.Frame(tabs, padding=12)
+        self.claude_stop = threading.Event()
+        self.claude_worker = None
+        self.claude_password = tk.StringVar()
+        ttk.Label(claude, text='专用代理由启动器自动认证。').pack(anchor='w')
+        self.claude_api = tk.BooleanVar(value=False)
+        ttk.Label(claude, text='WSL 专用 Chrome · Palo Alto 时区').pack(anchor='w')
+        self.session_options = ROOT / 'chrome-session-options.json'
+        self.remember_login = tk.BooleanVar(value=read(self.session_options).get('remember_login') is True)
+        ttk.Checkbutton(claude, text='记住登录（下次启动生效，取消勾选使用无痕窗口）',
+                        variable=self.remember_login, command=self.save_session_options).pack(anchor='w')
+        ttk.Label(claude, text='更改网页隔离后，在 v2rayN 重新加载当前路由。隔离针对当前路由配置。').pack(anchor='w')
+        ttk.Checkbutton(claude, text="同时拦截普通入口的 Claude API（影响 Claude Code）", variable=self.claude_api).pack(anchor="w")
+        for title, action in [('启用网页隔离', True), ('移除网页隔离', False)]:
+            ttk.Button(claude, text=title, command=lambda v=action:self.claude_policy(v)).pack(anchor='w',pady=3)
+        ttk.Button(claude, text='启动 Claude 专用浏览器',command=self.start_claude).pack(anchor='w')
+        ttk.Button(claude, text='结束专用会话',command=self.claude_stop.set).pack(anchor='w')
         rules = ttk.Frame(tabs, padding=10)
         logs = ttk.Frame(tabs, padding=8)
         from tun_activity import TunActivity
@@ -193,6 +210,7 @@ class Console:
         self.tree.pack(fill='both',expand=True)
         self.log = tk.Text(logs, wrap='word', state='disabled', font=('Consolas',10))
         self.log.pack(fill='both',expand=True)
+        tabs.add(claude, text="Claude 浏览器")
         self.refresh(True)
         threading.Thread(target=self.observe,daemon=True).start()
         self.root.after(2000, self.poll_rules)
@@ -213,7 +231,7 @@ class Console:
         if label not in self.route_options:
             return
         guid = self.route_options[label]
-        active = bool(guard_live.tun_luid())
+        active = bool(guard_live.adapter_luid(guard_live.alias))
         if active and not messagebox.askokcancel('切换物理出口', '应用此选择会重启 TUN，当前连接可能短暂中断。继续？'):
             return
         choice = {'guid': guid, 'label': label}
@@ -264,10 +282,10 @@ class Console:
                     installed = guard_live.installed(handle)
                 interface = guard_live.tun_luid()
                 text = ('保护已开启' if installed else '保护已关闭') + '    ·    ' + (
-                    'TUN 网卡已创建' if interface else 'TUN 网卡未启动')
+                    ('v2rayN TUN · xray_tun' if interface == guard_live.native_luid() else 'Bridge TUN 已创建') if interface else 'TUN 网卡未启动')
             except OSError as exc:
                 state=guard_live.recent_status()
-                text=(state or '当前权限无法读取实时保护状态')+'    ·    '+('TUN 网卡已创建' if guard_live.tun_luid() else 'TUN 网卡未启动')
+                text=(state or '当前权限无法读取实时保护状态')+'    ·    '+(('v2rayN TUN · xray_tun' if guard_live.native_luid() == guard_live.tun_luid() else 'Bridge TUN 已创建') if guard_live.tun_luid() else 'TUN 网卡未启动')
             runtime = read(ROOT / 'mihomo-runtime-report.json')
             bound = (runtime.get('boundInterface') or runtime.get('physicalInterface') or '待确认'
                      if runtime.get('state') == 'running' and guard_live.tun_luid() else '未启用或待确认')
@@ -283,10 +301,49 @@ class Console:
                 pass
             time.sleep(1)
 
+    def claude_policy(self, enabled):
+        from tun_controller.claude_session import configure
+        try:
+            configure(config_path().parents[1], enabled, ROOT / 'route-backups', self.claude_api.get())
+            self.claude_stop.set()
+            self.status.set('已保存，请在 v2rayN 重新加载当前路由。')
+        except Exception as exc:
+            self.status.set(str(exc))
+
+    def save_session_options(self):
+        try:
+            save(self.session_options, {'remember_login': self.remember_login.get()})
+        except OSError as exc:
+            self.status.set(f'登录偏好保存失败：{exc}')
+
+    def start_claude(self):
+        if self.claude_worker and self.claude_worker.is_alive():
+            return
+        remember = self.remember_login.get()
+        self.claude_stop.clear()
+        def session():
+            try:
+                from tun_controller.claude_session import launch
+                launch(config_path(), self.claude_stop, lambda msg:self.events.put(('log', msg+'\n')),
+                       lambda value:self.events.put(('session-password',value)), remember=remember)
+            except Exception as exc:
+                self.events.put(('log', 'Claude 会话：'+str(exc)+'\n'))
+            else:
+                self.events.put(('log', 'Claude 专用会话已结束。\n'))
+        self.claude_worker = threading.Thread(target=session,daemon=True)
+        self.claude_worker.start()
+
     def close(self):
+        self.claude_stop.set()
         self.activity.stop.set()
         self.access.end()
-        self.root.destroy()
+        self.finish_close()
+
+    def finish_close(self):
+        if self.claude_worker and self.claude_worker.is_alive():
+            self.root.after(150, self.finish_close)
+        else:
+            self.root.destroy()
 
     def launch_async(self, action):
         def request():
@@ -306,7 +363,9 @@ class Console:
     def poll_log(self):
         while not self.events.empty():
             kind, value = self.events.get()
-            if kind == 'bound':
+            if kind == 'session-password':
+                self.claude_password.set(value)
+            elif kind == 'bound':
                 self.bound.set('当前出口：' + value)
             elif kind in ('routes', 'route-error'):
                 self.route_refresh.configure(state='normal')

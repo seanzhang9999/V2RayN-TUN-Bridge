@@ -1,0 +1,30 @@
+# Dedicated browser on Windows and macOS
+
+The browser and its workers run inside a Linux network namespace containing only loopback. The browser connects to its private guest proxy. Framed traffic on standard input/output reaches a single configured HTTP CONNECT relay on the host. When that relay goes away, the guest has no physical route. The browser sets America/Los_Angeles locally. The host keeps its time zone.
+
+### Windows
+
+Windows apps → v2rayN native TUN or Bridge TUN → v2rayN routing → physical uplink. WFP guards physical egress. Ordinary Claude web traffic is blocked by the active routing profile. Dedicated Chrome → private guest proxy → WSL stdio → authenticated session Xray → selected node. With native Xray TUN, the session uses 1081 for transport to the selected node. One TUN is active at a time.
+
+Prerequisites: working WSL2/WSLg, a Debian guest registered as BridgeChrome, iproute2, util-linux, tzdata, Python 3, a non-root user named bridgechrome with a writable home, and google-chrome on PATH. Install Chrome for the guest architecture and CJK fonts if needed. Install src/tun_controller/bridge_wsl.py as /opt/bridge-chrome/bridge_wsl.py in the guest. In the working-directory console, enable the guard, confirm the TUN, enable web isolation and reload the active route if needed. Launch from the Claude browser tab. Remember login uses a dedicated profile; temporary sessions use incognito.
+
+For the optional acceptance test install tests/verify_browser_session.py as /opt/bridge-chrome/verify_wsl.py beside the guest module. On Windows run that test with Python, passing first, again, private, then return as the first argument and the same fresh UUID as the second. This exercises real Chrome, cookie retention, page and Worker time zones, relay failure and attempted direct connections using test servers.
+
+### macOS preview
+
+This is a host launcher for an existing graphical Debian VM, including arm64 Debian Chromium on Apple Silicon. It does not install the VM or a macOS system-wide guard. The window appears in the VM console. A local HTTP CONNECT relay must already be running on the Mac. If ordinary access to Claude is blocked, choose a dedicated permitted relay. Do not give the guest browser the ordinary blocked proxy. Mac desktop and SSH lifecycle have not been validated on physical Mac hardware.
+
+1. Create a dedicated Debian graphical VM. Install chromium, python3, iproute2, util-linux, openssh-server, sudo, tzdata and fonts-noto-cjk in the guest. Log into an X11 desktop as bridgechrome. This preview expects display :0 with a working /home/bridgechrome/.Xauthority. Verify that the desktop user can open an X client there.
+2. In the guest, install the two files below as root, into a root-owned directory. Allow the SSH user passwordless sudo for the installed launch-guest command only. The wrapper accepts only its optional remember-login flag and drops privileges before starting Chromium.
+
+       sudo install -d -m 755 /opt/bridge-chrome
+       sudo install -m 644 src/tun_controller/bridge_wsl.py /opt/bridge-chrome/
+       sudo install -m 755 macos/launch-guest /opt/bridge-chrome/
+
+3. Set up an SSH alias for the VM with key authentication and verify its host key. On the Mac run the following from the repository with the actual relay port.
+
+       python3 macos/launch.py MY_VM --proxy-port PORT --remember-login
+
+   Omit --remember-login for a fresh incognito session. Add --authenticated if the host HTTP proxy requires username session and a password. Keep the launcher running until the browser closes. The SSH stream carries only proxy frames and connects to the configured loopback port. No public proxy listener is created.
+
+The profile remembers cookies until expiry or revocation by the website. Neither platform guarantees continued login.

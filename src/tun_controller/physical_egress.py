@@ -53,6 +53,9 @@ class PhysicalEgress:
                     "servers": [{"address": "127.0.0.1", "port": 1081}]}}
             ],
         }
+        self.start_config(config)
+
+    def start_config(self, config):
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel.CreateJobObjectW.restype = ctypes.c_void_p
         job = kernel.CreateJobObjectW(None, None)

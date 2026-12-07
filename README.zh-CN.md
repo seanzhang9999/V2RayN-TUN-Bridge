@@ -51,3 +51,5 @@ flowchart LR
 
 - [managed-tun](https://github.com/seanzhang9999/managed-tun) — macOS 对应实现：v2rayN 之下的独立 sing-box TUN，
   用「事实 → 证据 → 诊断 → 动作」的可解释判据层定位故障，而不是靠状态字段反推。
+
+[Dedicated browser setup · Windows / macOS](docs/dedicated-browser.md)

@@ -35,3 +35,5 @@ On a Windows laptop connected to a Wi-Fi hotspot, the DHCP server renewed the le
 - [managed-tun](https://github.com/seanzhang9999/managed-tun) — the macOS counterpart: a standalone
   sing-box TUN beneath v2rayN with an explainable judgement layer (facts → evidence → diagnosis →
   action), so failures are named and repaired by conclusion instead of being inferred from status flags.
+
+[Dedicated browser setup · Windows / macOS](docs/dedicated-browser.md)
