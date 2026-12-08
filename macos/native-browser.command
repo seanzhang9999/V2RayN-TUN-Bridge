@@ -129,8 +129,9 @@ browser.on("exit", () => {
 # including tabs and popups opened after launch.
 MOBILE_UA_SESSION = r"""
 const { spawn } = require("node:child_process");
-const { args, userAgent, metadata, url } = JSON.parse(process.argv[1]);
-const chromeArgs = [...args, "--remote-debugging-pipe", "about:blank"];
+const { args, userAgent, metadata, url, noSandbox } = JSON.parse(process.argv[1]);
+const launchArgs = noSandbox ? [...args, "--no-sandbox"] : args;
+const chromeArgs = [...launchArgs, "--remote-debugging-pipe", "about:blank"];
 const browser = spawn(chromeArgs[0], chromeArgs.slice(1), {
   stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"]
 });
@@ -186,6 +187,14 @@ async function applyOverride(targetId) {
     userAgent, userAgentMetadata: metadata
   }, sessionId);
 }
+let ready = false;
+const startupTimer = setTimeout(() => {
+  if (!ready) {
+    console.error("手机 UA 会话启动超时：Chrome 可能不支持 UA 覆盖。");
+    browser.kill();
+    process.exitCode = 2;
+  }
+}, 20000);
 (async () => {
   await send("Target.setDiscoverTargets", { discover: true });
   const { targetInfos } = await send("Target.getTargets");
@@ -208,12 +217,20 @@ async function applyOverride(targetId) {
   for (const targetId of queued) scheduleOverride(targetId);
   queued.clear();
   await overrideChain;
-})().catch(error => console.error(error.message));
+  ready = true;
+  clearTimeout(startupTimer);
+  console.log("READY");
+})().catch(error => {
+  console.error(error.message);
+  clearTimeout(startupTimer);
+});
 browser.on("error", error => {
   console.error(error.message);
   process.exitCode = 1;
 });
 browser.on("exit", code => {
+  clearTimeout(startupTimer);
+  if (!ready) console.error("Chrome 启动阶段退出，UA 覆盖未能建立。");
   process.exitCode = code === null ? 1 : code;
 });
 for (const signal of ["SIGINT", "SIGTERM"]) {
@@ -240,17 +257,57 @@ def run_local_mobile_probe(args, port, user_agent):
         raise RuntimeError(result.stderr.strip() or "本地手机 UA 探测失败。")
 
 
+def _attempt_mobile_session(node, script, settings, zone, wait_ready):
+    """启动一次 CDP 会话。返回 (退出码, 是否收到 READY, stderr 文本)。"""
+    proc = subprocess.Popen(
+        [node, "-e", script, settings],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env={**os.environ, "TZ": zone},
+    )
+    ready = False
+    if wait_ready:
+        # 在 UA 覆盖真正建立前阻塞读取首行；READY 表示握手成功。
+        first = proc.stdout.readline().strip()
+        ready = first == "READY"
+        if not ready:
+            # 启动失败：把 node 的诊断信息并回 stderr。
+            if first:
+                print(first, file=sys.stderr, flush=True)
+    try:
+        # READY 后仍可能持续输出（如导航错误），转发到 stderr。
+        for line in proc.stdout:
+            if line.strip():
+                print(line, end="", file=sys.stderr, flush=True)
+        rc = proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        rc = proc.wait()
+    stderr = proc.stderr.read()
+    return rc, ready, stderr
+
+
 def run_mobile_ua_session(args, user_agent, zone, url=None):
     node = find_node()
     if node is None:
         raise RuntimeError("手机 UA 浏览需要本机 Node.js。")
-    settings = json.dumps({
-        "args": args, "userAgent": user_agent, "metadata": MOBILE_METADATA,
-        "url": url,
-    })
-    return subprocess.call(
-        [node, "-e", MOBILE_UA_SESSION, settings], env={**os.environ, "TZ": zone},
-    )
+
+    def settings(no_sandbox):
+        return json.dumps({
+            "args": args, "userAgent": user_agent, "metadata": MOBILE_METADATA,
+            "url": url, "noSandbox": no_sandbox,
+        })
+
+    # 默认保留 Chrome 沙箱；仅当覆盖在启动阶段失败时才降级重试。
+    rc, ready, err = _attempt_mobile_session(node, MOBILE_UA_SESSION, settings(False), zone, True)
+    if ready:
+        return rc
+    # 启动阶段未建立覆盖（Chrome 158 等版本在 setUserAgentOverride 时崩溃）。
+    print("手机 UA：标准沙箱下覆盖启动失败，降级重试（--no-sandbox）…", file=sys.stderr, flush=True)
+    rc, ready, fallback_err = _attempt_mobile_session(
+        node, MOBILE_UA_SESSION, settings(True), zone, True)
+    if not ready:
+        raise RuntimeError((fallback_err or err or "手机 UA 浏览启动失败。").strip())
+    return rc
 
 
 def local_ua_test(mode, show_page=True):
