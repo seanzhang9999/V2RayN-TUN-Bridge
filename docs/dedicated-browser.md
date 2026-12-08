@@ -18,7 +18,7 @@ Use a verified local proxy endpoint. The launcher gives Chrome one fixed proxy a
 
 Run `python3 tests/verify_native_macos_browser.py` on a Mac with Google Chrome installed. The headless Chrome test exercises the launcher arguments in two time zones and languages. It confirms that the browser reaches a test relay, then closes the relay including any preconnected sockets. After the cut, it requires both HTTP and HTTPS requests to fail and a directly reachable witness to report zero browser connections.
 
-Choose **本地 UA 测试** in the launcher and select the desktop or mobile test UA. A temporary headless Chrome process sends a request to the built-in loopback fixture. The report displays the `User-Agent` and `Sec-CH-UA-Mobile` headers received by that fixture. The mobile fixture changes the UA string. The report opens in a separate temporary Chrome profile. The local listener serves only the probe and report pages and does not forward requests.
+Choose **本地 UA 测试** in the launcher and select the desktop or mobile test UA. A temporary headless Chrome process sends a request to the built-in loopback fixture. The report displays the `User-Agent` and `Sec-CH-UA-Mobile` headers received by that fixture. The desktop fixture uses the browser's own UA and expects `Sec-CH-UA-Mobile: ?0`. The mobile fixture uses Node.js and a private Chrome debugging pipe to apply its UA string and mobile Client Hint to a single loopback target. It expects `Sec-CH-UA-Mobile: ?1`. The report opens in a separate temporary Chrome profile. The local listener serves only the probe and report pages and does not forward requests.
 
 ### macOS Debian VM preview
 

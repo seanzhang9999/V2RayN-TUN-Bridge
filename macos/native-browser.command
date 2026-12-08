@@ -5,9 +5,11 @@ import argparse
 import fcntl
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -38,6 +40,92 @@ def session_args(profile, proxy_port, language, private, layout="desktop"):
     if private:
         args.append("--incognito")
     return args
+
+
+# Use a private debugging pipe so the test override is scoped to a single local target.
+LOCAL_MOBILE_PROBE = r"""
+const { spawn } = require("node:child_process");
+const { args, port, userAgent } = JSON.parse(process.argv[1]);
+const browser = spawn(args[0], [...args.slice(1), "--headless", "--remote-debugging-pipe", "about:blank"],
+  { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+const input = browser.stdio[3];
+const output = browser.stdio[4].setEncoding("utf8");
+let buffer = "";
+let sequence = 0;
+const pending = new Map();
+
+output.on("data", chunk => {
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf("\0")) !== -1) {
+    const message = JSON.parse(buffer.slice(0, end));
+    buffer = buffer.slice(end + 1);
+    const response = pending.get(message.id);
+    if (response) {
+      pending.delete(message.id);
+      if (message.error) response.reject(new Error(message.error.message));
+      else response.resolve(message.result);
+    }
+  }
+});
+function send(method, params = {}, sessionId) {
+  return new Promise((resolve, reject) => {
+    const id = ++sequence;
+    pending.set(id, { resolve, reject });
+    input.write(JSON.stringify({ id, method, params, sessionId }) + "\0", error => {
+      if (error) reject(error);
+    });
+  });
+}
+const deadline = setTimeout(() => {
+  console.error("Chrome 本地 UA 探测超时。");
+  process.exitCode = 1;
+  browser.kill();
+}, 12000);
+browser.on("error", error => {
+  console.error(error.message);
+  process.exitCode = 1;
+  clearTimeout(deadline);
+});
+browser.on("exit", () => {
+  clearTimeout(deadline);
+  for (const response of pending.values()) response.reject(new Error("Chrome 已退出。"));
+});
+(async () => {
+  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+  const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+  await send("Emulation.setUserAgentOverride", {
+    userAgent,
+    userAgentMetadata: {
+      platform: "Android", platformVersion: "10", architecture: "",
+      model: "PA Home local test", mobile: true
+    }
+  }, sessionId);
+  const result = await send("Page.navigate", { url: `http://127.0.0.1:${port}/ua-probe` }, sessionId);
+  if (result.errorText) throw new Error(result.errorText);
+})().catch(error => {
+  console.error(error.message);
+  process.exitCode = 1;
+}).finally(() => {
+  clearTimeout(deadline);
+  browser.kill();
+});
+"""
+
+
+def run_local_mobile_probe(args, port, user_agent):
+    node = shutil.which("node", path=os.pathsep.join([
+        os.environ.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin",
+    ]))
+    if node is None:
+        raise RuntimeError("手机 UA 测试需要本机 Node.js。")
+    settings = json.dumps({"args": args, "port": port, "userAgent": user_agent})
+    result = subprocess.run(
+        [node, "-e", LOCAL_MOBILE_PROBE, settings], capture_output=True, text=True, timeout=18,
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "本地手机 UA 探测失败。")
+
 
 
 def local_ua_test(mode, show_page=True):
@@ -94,22 +182,27 @@ dd {{margin: 0; padding: .75rem; background: #f1f2f4; overflow-wrap: anywhere}}
                 profile = Path(folder)
                 args = session_args(profile / "probe", server.server_port, "zh-CN", True)
                 if mode == "mobile":
-                    args.append(f"--user-agent={mobile_ua}")
-                with subprocess.Popen(
-                    [*args, "--headless", origin + "/ua-probe"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                ) as probe:
-                    try:
-                        probe_received.wait(timeout=15)
-                    finally:
-                        if probe.poll() is None:
-                            probe.terminate()
-                            try:
-                                probe.wait(timeout=5)
-                            except subprocess.TimeoutExpired:
-                                probe.kill()
+                    run_local_mobile_probe(args, server.server_port, mobile_ua)
+                else:
+                    with subprocess.Popen(
+                        [*args, "--headless", origin + "/ua-probe"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    ) as probe:
+                        try:
+                            probe_received.wait(timeout=15)
+                        finally:
+                            if probe.poll() is None:
+                                probe.terminate()
+                                try:
+                                    probe.wait(timeout=5)
+                                except subprocess.TimeoutExpired:
+                                    probe.kill()
                 if not received.get("User-Agent"):
                     raise RuntimeError("本机测试页未收到 User-Agent 请求头。")
+                expected_hint = "?1" if mode == "mobile" else "?0"
+                if received.get("Sec-CH-UA-Mobile") != expected_hint:
+                    actual_hint = received.get("Sec-CH-UA-Mobile") or "未发送"
+                    raise RuntimeError(f"本机收到的 Sec-CH-UA-Mobile 为 {actual_hint}，预期 {expected_hint}。")
                 if show_page:
                     print(f"网页收到的 User-Agent：{received['User-Agent']}", flush=True)
                     report_args = session_args(profile / "report", server.server_port, "zh-CN", True)
