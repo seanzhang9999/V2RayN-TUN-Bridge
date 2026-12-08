@@ -20,6 +20,17 @@ CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 PROFILE = Path.home() / "Library/Application Support/PA Home Native Browser"
 WINDOW_SIZES = {"desktop": "1200,850", "narrow": "500,850"}
 
+# Normal browsing uses a realistic mobile UA. The loopback fixture keeps its
+# explicit PAHomeLocalTest marker so external sites never see a test fixture.
+MOBILE_UA = (
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Mobile Safari/537.36"
+)
+MOBILE_METADATA = {
+    "platform": "Android", "platformVersion": "14", "architecture": "",
+    "model": "Pixel 8", "mobile": True,
+}
+
 
 def session_args(profile, proxy_port, language, private, layout="desktop"):
     args = [
@@ -113,10 +124,112 @@ browser.on("exit", () => {
 """
 
 
-def run_local_mobile_probe(args, port, user_agent):
-    node = shutil.which("node", path=os.pathsep.join([
+# Keep the debugging pipe private. The Node manager stays alive for the whole
+# browser session and applies the mobile UA override to every page target,
+# including tabs and popups opened after launch.
+MOBILE_UA_SESSION = r"""
+const { spawn } = require("node:child_process");
+const { args, userAgent, metadata, url } = JSON.parse(process.argv[1]);
+const chromeArgs = [...args, "--remote-debugging-pipe", "about:blank"];
+const browser = spawn(chromeArgs[0], chromeArgs.slice(1), {
+  stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"]
+});
+const input = browser.stdio[3];
+const output = browser.stdio[4].setEncoding("utf8");
+let buffer = "";
+let sequence = 0;
+const pending = new Map();
+const overridden = new Set();
+const queued = new Set();
+let setupDone = false;
+let overrideChain = Promise.resolve();
+function scheduleOverride(targetId) {
+  if (overridden.has(targetId) || queued.has(targetId)) return;
+  if (!setupDone) {
+    queued.add(targetId);
+    return;
+  }
+  overridden.add(targetId);
+  overrideChain = overrideChain
+    .then(() => applyOverride(targetId))
+    .catch(error => console.error(error.message));
+}
+function send(method, params = {}, sessionId) {
+  return new Promise((resolve, reject) => {
+    const id = ++sequence;
+    pending.set(id, { resolve, reject });
+    input.write(JSON.stringify({ id, method, params, sessionId }) + "\0", error => {
+      if (error) reject(error);
+    });
+  });
+}
+output.on("data", chunk => {
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf("\0")) !== -1) {
+    const message = JSON.parse(buffer.slice(0, end));
+    buffer = buffer.slice(end + 1);
+    const response = pending.get(message.id);
+    if (response) {
+      pending.delete(message.id);
+      if (message.error) response.reject(new Error(message.error.message));
+      else response.resolve(message.result);
+    } else if (message.method === "Target.targetCreated" &&
+               message.params.targetInfo.type === "page") {
+      scheduleOverride(message.params.targetInfo.targetId);
+    }
+  }
+});
+async function applyOverride(targetId) {
+  const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+  await send("Emulation.setUserAgentOverride", {
+    userAgent, userAgentMetadata: metadata
+  }, sessionId);
+}
+(async () => {
+  await send("Target.setDiscoverTargets", { discover: true });
+  const { targetInfos } = await send("Target.getTargets");
+  for (const target of targetInfos) {
+    if (target.type === "page") scheduleOverride(target.targetId);
+  }
+  // Apply the override before the first navigation so even the initial page
+  // sends the mobile UA and Client Hint to the external site.
+  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+  overridden.add(targetId);
+  const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+  await send("Emulation.setUserAgentOverride", {
+    userAgent, userAgentMetadata: metadata
+  }, sessionId);
+  if (url) {
+    const result = await send("Page.navigate", { url }, sessionId);
+    if (result.errorText) throw new Error(result.errorText);
+  }
+  setupDone = true;
+  for (const targetId of queued) scheduleOverride(targetId);
+  queued.clear();
+  await overrideChain;
+})().catch(error => console.error(error.message));
+browser.on("error", error => {
+  console.error(error.message);
+  process.exitCode = 1;
+});
+browser.on("exit", code => {
+  process.exitCode = code === null ? 1 : code;
+});
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, () => browser.kill());
+}
+"""
+
+
+def find_node():
+    return shutil.which("node", path=os.pathsep.join([
         os.environ.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin",
     ]))
+
+
+def run_local_mobile_probe(args, port, user_agent):
+    node = find_node()
     if node is None:
         raise RuntimeError("手机 UA 测试需要本机 Node.js。")
     settings = json.dumps({"args": args, "port": port, "userAgent": user_agent})
@@ -126,6 +239,18 @@ def run_local_mobile_probe(args, port, user_agent):
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or "本地手机 UA 探测失败。")
 
+
+def run_mobile_ua_session(args, user_agent, zone, url=None):
+    node = find_node()
+    if node is None:
+        raise RuntimeError("手机 UA 浏览需要本机 Node.js。")
+    settings = json.dumps({
+        "args": args, "userAgent": user_agent, "metadata": MOBILE_METADATA,
+        "url": url,
+    })
+    return subprocess.call(
+        [node, "-e", MOBILE_UA_SESSION, settings], env={**os.environ, "TZ": zone},
+    )
 
 
 def local_ua_test(mode, show_page=True):
@@ -213,7 +338,7 @@ dd {{margin: 0; padding: .75rem; background: #f1f2f4; overflow-wrap: anywhere}}
     return received
 
 
-def launch(profile, port, zone, language, private, layout):
+def launch(profile, port, zone, language, private, layout, mobile_ua=False):
     profile.mkdir(mode=0o700, exist_ok=True)
     with (profile / ".launcher.lock").open("a") as lock:
         try:
@@ -222,6 +347,8 @@ def launch(profile, port, zone, language, private, layout):
             print("专用 Chrome 已在运行。退出该专用窗口后，可重新设定参数。", file=sys.stderr)
             return 1
         args = session_args(profile, port, language, private, layout)
+        if mobile_ua:
+            return run_mobile_ua_session(args, MOBILE_UA, zone)
         # Keep Chrome's own renderer and network-service sandboxes enabled.
         return subprocess.call([*args, "about:blank"], env={**os.environ, "TZ": zone})
 
@@ -233,6 +360,8 @@ def main():
     parser.add_argument("--language", default="en-US")
     parser.add_argument("--private", action="store_true")
     parser.add_argument("--layout", choices=WINDOW_SIZES, default="desktop", help="Initial window size")
+    parser.add_argument("--mobile-ua", action="store_true",
+                        help="Apply mobile User-Agent and Client Hints during normal browsing")
     parser.add_argument("--ua-test", choices=("desktop", "mobile"), help="Show received headers on a local test page")
     options = parser.parse_args()
 
@@ -269,6 +398,7 @@ def main():
             options.language = input(f"浏览器语言 [{options.language}] > ").strip() or options.language
             mode = input("会话 [1 记住登录 / 2 无痕，默认 2] > ").strip()
             layout = input("布局 [1 电脑 / 2 手机窄屏预览，默认 1] > ").strip()
+            ua_choice = input("User-Agent [1 电脑 / 2 手机，默认跟随布局] > ").strip()
         except (EOFError, KeyboardInterrupt):
             return 0
         except ValueError:
@@ -277,8 +407,11 @@ def main():
             parser.error("会话只接受 1 或 2。")
         if layout not in ("", "1", "2"):
             parser.error("布局只接受 1 或 2。")
+        if ua_choice not in ("", "1", "2"):
+            parser.error("User-Agent 只接受 1 或 2。")
         options.private = mode != "1"
         options.layout = "narrow" if layout == "2" else "desktop"
+        options.mobile_ua = ua_choice == "2" if ua_choice else options.layout == "narrow"
 
     if options.proxy_port is None or not 1 <= options.proxy_port <= 65535:
         parser.error("请指定 1–65535 的本机代理端口。")
@@ -289,13 +422,16 @@ def main():
     if not re.fullmatch(r"[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*", options.language):
         parser.error("请输入语言标签，例如 zh-CN 或 en-US。")
 
-    print(f"专用 Chrome · 127.0.0.1:{options.proxy_port} · {options.timezone} · {options.language}",
-          flush=True)
+    mobile_ua = options.mobile_ua or options.layout == "narrow"
+    print(f"专用 Chrome · 127.0.0.1:{options.proxy_port} · {options.timezone} · {options.language}"
+          f" · {'手机 UA' if mobile_ua else '电脑 UA'}", flush=True)
     try:
         if options.private:
             with tempfile.TemporaryDirectory(prefix="pahome-native-chrome-") as directory:
-                return launch(Path(directory), options.proxy_port, options.timezone, options.language, True, options.layout)
-        return launch(PROFILE, options.proxy_port, options.timezone, options.language, False, options.layout)
+                return launch(Path(directory), options.proxy_port, options.timezone,
+                              options.language, True, options.layout, mobile_ua)
+        return launch(PROFILE, options.proxy_port, options.timezone,
+                      options.language, False, options.layout, mobile_ua)
     except OSError as exc:
         parser.exit(1, f"启动失败：{exc}\n")
 
