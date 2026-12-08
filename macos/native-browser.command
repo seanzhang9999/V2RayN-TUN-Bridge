@@ -3,12 +3,15 @@
 
 import argparse
 import fcntl
+from html import escape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
@@ -37,6 +40,74 @@ def session_args(profile, proxy_port, language, private, layout="desktop"):
     return args
 
 
+def local_ua_test(mode, show_page=True):
+    received = {}
+    # Deliberately mark the mobile UA as a test fixture.
+    mobile_ua = (
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/100.0.0.0 Mobile Safari/537.36 PAHomeLocalTest/1.0"
+    )
+
+    class LocalPage(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            if self.path == origin + "/ua-probe":
+                for name in ("User-Agent", "Sec-CH-UA-Mobile"):
+                    received[name] = self.headers.get(name, "")
+            elif self.path != origin + "/ua-result" or not received:
+                self.send_error(404)
+                return
+            values = "".join(
+                f"<dt>{name}</dt><dd>{escape(value or '未发送')}</dd>"
+                for name, value in received.items()
+            )
+            label = "手机测试 UA" if mode == "mobile" else "电脑 UA"
+            page = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<title>本地 User-Agent 测试</title><meta name="viewport" content="width=device-width">
+<style>
+body {{font: 16px/1.6 system-ui; margin: 3rem auto; max-width: 52rem; padding: 0 1.25rem}}
+dt {{font-weight: bold; margin-top: 1rem}}
+dd {{margin: 0; padding: .75rem; background: #f1f2f4; overflow-wrap: anywhere}}
+</style>
+<h1>本地 User-Agent 测试</h1>
+<p>选择：{label}。以下为测试请求到达本机服务器时的请求头。</p>
+<dl>{values}</dl>""".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(page)
+
+    # This listener answers only its two fixture URLs and never forwards a request.
+    with ThreadingHTTPServer(("127.0.0.1", 0), LocalPage) as server:
+        origin = f"http://127.0.0.1:{server.server_port}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="pahome-ua-test-") as folder:
+                profile = Path(folder)
+                args = session_args(profile / "probe", server.server_port, "zh-CN", True)
+                if mode == "mobile":
+                    args.append(f"--user-agent={mobile_ua}")
+                subprocess.run(
+                    [*args, "--headless", "--dump-dom", origin + "/ua-probe"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=25, check=True,
+                )
+                if not received.get("User-Agent"):
+                    raise RuntimeError("本机测试页未收到 User-Agent 请求头。")
+                if show_page:
+                    print(f"网页收到的 User-Agent：{received['User-Agent']}", flush=True)
+                    report_args = session_args(profile / "report", server.server_port, "zh-CN", True)
+                    subprocess.run([*report_args, origin + "/ua-result"], check=True)
+        finally:
+            server.shutdown()
+            thread.join()
+    return received
+
+
 def launch(profile, port, zone, language, private, layout):
     profile.mkdir(mode=0o700, exist_ok=True)
     with (profile / ".launcher.lock").open("a") as lock:
@@ -57,10 +128,31 @@ def main():
     parser.add_argument("--language", default="en-US")
     parser.add_argument("--private", action="store_true")
     parser.add_argument("--layout", choices=WINDOW_SIZES, default="desktop", help="Initial window size")
+    parser.add_argument("--ua-test", choices=("desktop", "mobile"), help="Show received headers on a local test page")
     options = parser.parse_args()
 
     if not CHROME.is_file():
         parser.exit(1, "找不到 /Applications 中的 Google Chrome。\n")
+
+    if len(sys.argv) == 1:
+        try:
+            purpose = input("启动 [1 正常浏览 / 2 本地 UA 测试，默认 1] > ").strip()
+            if purpose == "2":
+                device = input("User-Agent [1 电脑 / 2 手机，默认 1] > ").strip()
+                if device not in ("", "1", "2"):
+                    parser.error("User-Agent 只接受 1 或 2。")
+                options.ua_test = "mobile" if device == "2" else "desktop"
+            elif purpose not in ("", "1"):
+                parser.error("启动选项只接受 1 或 2。")
+        except (EOFError, KeyboardInterrupt):
+            return 0
+
+    if options.ua_test:
+        try:
+            local_ua_test(options.ua_test)
+            return 0
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            parser.exit(1, f"本地 UA 测试失败：{exc}\n")
 
     if len(sys.argv) == 1:
         try:
