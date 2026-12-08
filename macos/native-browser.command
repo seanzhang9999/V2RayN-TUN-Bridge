@@ -42,6 +42,7 @@ def session_args(profile, proxy_port, language, private, layout="desktop"):
 
 def local_ua_test(mode, show_page=True):
     received = {}
+    probe_received = threading.Event()
     # Deliberately mark the mobile UA as a test fixture.
     mobile_ua = (
         "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -80,6 +81,8 @@ dd {{margin: 0; padding: .75rem; background: #f1f2f4; overflow-wrap: anywhere}}
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(page)
+            if self.path == origin + "/ua-probe":
+                probe_received.set()
 
     # This listener answers only its two fixture URLs and never forwards a request.
     with ThreadingHTTPServer(("127.0.0.1", 0), LocalPage) as server:
@@ -92,10 +95,19 @@ dd {{margin: 0; padding: .75rem; background: #f1f2f4; overflow-wrap: anywhere}}
                 args = session_args(profile / "probe", server.server_port, "zh-CN", True)
                 if mode == "mobile":
                     args.append(f"--user-agent={mobile_ua}")
-                subprocess.run(
-                    [*args, "--headless", "--dump-dom", origin + "/ua-probe"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=25, check=True,
-                )
+                with subprocess.Popen(
+                    [*args, "--headless", origin + "/ua-probe"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                ) as probe:
+                    try:
+                        probe_received.wait(timeout=15)
+                    finally:
+                        if probe.poll() is None:
+                            probe.terminate()
+                            try:
+                                probe.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                probe.kill()
                 if not received.get("User-Agent"):
                     raise RuntimeError("本机测试页未收到 User-Agent 请求头。")
                 if show_page:
