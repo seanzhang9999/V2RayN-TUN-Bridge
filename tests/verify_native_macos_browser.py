@@ -29,7 +29,7 @@ async function probe(url) {
   }
 }
 (async () => {
-  const resultData = {page:getZone(), worker:await workerZone, language:navigator.language};
+  const resultData = {page:getZone(), worker:await workerZone, language:navigator.language, width:window.outerWidth, mobile:navigator.userAgentData.mobile};
   resultData.before = await probe('/before');
   resultData.httpAfter = await probe('/after');
   resultData.httpsAfter = await probe('https://' + location.host + '/after');
@@ -125,7 +125,7 @@ def dump_dom(args, url, zone):
     return run.stdout
 
 
-def test_case(zone, offsets, language):
+def test_case(zone, offsets, language, layout, width):
     with Witness() as witness, tempfile.TemporaryDirectory() as profile:
         serve(witness)
         try:
@@ -138,7 +138,7 @@ def test_case(zone, offsets, language):
             with Relay(origin) as relay:
                 thread = serve(relay)
                 try:
-                    args = session_args(Path(profile) / "isolated", relay.server_port, language, True)
+                    args = session_args(Path(profile) / "isolated", relay.server_port, language, True, layout)
                     html = dump_dom(args, origin + "/", zone)
                 finally:
                     if thread.is_alive():
@@ -153,6 +153,8 @@ def test_case(zone, offsets, language):
             print(json.dumps(result, ensure_ascii=False), flush=True)
             assert result["page"] == result["worker"] == [zone, *offsets]
             assert result["language"].lower() == language.lower()
+            assert result["width"] == width
+            assert result["mobile"] is False
             assert result["before"] == "via-test-proxy"
             assert result["httpAfter"] == result["httpsAfter"] == "TypeError"
             assert result["browser_direct_connections"] == 0
@@ -161,5 +163,5 @@ def test_case(zone, offsets, language):
 
 
 if __name__ == "__main__":
-    test_case("America/Los_Angeles", (480, 420), "en-US")
-    test_case("Asia/Tokyo", (-540, -540), "zh-CN")
+    test_case("America/Los_Angeles", (480, 420), "en-US", "desktop", 1200)
+    test_case("Asia/Tokyo", (-540, -540), "zh-CN", "narrow", 500)

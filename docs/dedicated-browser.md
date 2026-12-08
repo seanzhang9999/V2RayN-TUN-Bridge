@@ -12,7 +12,7 @@ For the optional acceptance test install tests/verify_browser_session.py as /opt
 
 ### macOS native Chrome
 
-Double-click `macos/native-browser.command` and enter the port of a local HTTP CONNECT proxy. The launcher prompts for an IANA time zone, a browser language and the session mode. It defaults to `America/Los_Angeles`, `en-US` and incognito. Remember login uses a dedicated Chrome profile under Application Support. The launcher leaves the system proxy, system time zone and the regular Chrome profile alone.
+Double-click `macos/native-browser.command` and enter the port of a local HTTP CONNECT proxy. The launcher prompts for an IANA time zone, a browser language, the session mode, and an initial window layout. The narrow preview starts a 500-pixel-wide Chrome window for checking responsive layouts. Chrome identifies itself as desktop Chrome in both layouts. It defaults to `America/Los_Angeles`, `en-US` and incognito. Remember login uses a dedicated Chrome profile under Application Support. The launcher leaves the system proxy, system time zone and the regular Chrome profile alone.
 
 Use a verified local proxy endpoint. The launcher gives Chrome one fixed proxy and disables the implicit loopback bypass and non-proxied WebRTC UDP. Its HTTP(S) fail-closed behavior applies to the launched Chrome session. It does not install a system firewall or a Network Extension.
 

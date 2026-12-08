@@ -13,9 +13,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 PROFILE = Path.home() / "Library/Application Support/PA Home Native Browser"
+WINDOW_SIZES = {"desktop": "1200,850", "narrow": "500,850"}
 
 
-def session_args(profile, proxy_port, language, private):
+def session_args(profile, proxy_port, language, private, layout="desktop"):
     args = [
         str(CHROME),
         f"--user-data-dir={profile}",
@@ -29,13 +30,14 @@ def session_args(profile, proxy_port, language, private):
         "--disable-sync",
         f"--lang={language}",
         f"--accept-lang={language}",
+        f"--window-size={WINDOW_SIZES[layout]}",
     ]
     if private:
         args.append("--incognito")
     return args
 
 
-def launch(profile, port, zone, language, private):
+def launch(profile, port, zone, language, private, layout):
     profile.mkdir(mode=0o700, exist_ok=True)
     with (profile / ".launcher.lock").open("a") as lock:
         try:
@@ -43,7 +45,7 @@ def launch(profile, port, zone, language, private):
         except BlockingIOError:
             print("专用 Chrome 已在运行。退出该专用窗口后，可重新设定参数。", file=sys.stderr)
             return 1
-        args = session_args(profile, port, language, private)
+        args = session_args(profile, port, language, private, layout)
         # Keep Chrome's own renderer and network-service sandboxes enabled.
         return subprocess.call([*args, "about:blank"], env={**os.environ, "TZ": zone})
 
@@ -54,6 +56,7 @@ def main():
     parser.add_argument("--timezone", default="America/Los_Angeles")
     parser.add_argument("--language", default="en-US")
     parser.add_argument("--private", action="store_true")
+    parser.add_argument("--layout", choices=WINDOW_SIZES, default="desktop", help="Initial window size")
     options = parser.parse_args()
 
     if not CHROME.is_file():
@@ -68,13 +71,17 @@ def main():
             options.timezone = input(f"浏览器时区 [{options.timezone}] > ").strip() or options.timezone
             options.language = input(f"浏览器语言 [{options.language}] > ").strip() or options.language
             mode = input("会话 [1 记住登录 / 2 无痕，默认 2] > ").strip()
+            layout = input("布局 [1 电脑 / 2 手机窄屏预览，默认 1] > ").strip()
         except (EOFError, KeyboardInterrupt):
             return 0
         except ValueError:
             parser.error("请输入有效的本机代理端口。")
         if mode not in ("", "1", "2"):
             parser.error("会话只接受 1 或 2。")
+        if layout not in ("", "1", "2"):
+            parser.error("布局只接受 1 或 2。")
         options.private = mode != "1"
+        options.layout = "narrow" if layout == "2" else "desktop"
 
     if options.proxy_port is None or not 1 <= options.proxy_port <= 65535:
         parser.error("请指定 1–65535 的本机代理端口。")
@@ -90,8 +97,8 @@ def main():
     try:
         if options.private:
             with tempfile.TemporaryDirectory(prefix="pahome-native-chrome-") as directory:
-                return launch(Path(directory), options.proxy_port, options.timezone, options.language, True)
-        return launch(PROFILE, options.proxy_port, options.timezone, options.language, False)
+                return launch(Path(directory), options.proxy_port, options.timezone, options.language, True, options.layout)
+        return launch(PROFILE, options.proxy_port, options.timezone, options.language, False, options.layout)
     except OSError as exc:
         parser.exit(1, f"启动失败：{exc}\n")
 
